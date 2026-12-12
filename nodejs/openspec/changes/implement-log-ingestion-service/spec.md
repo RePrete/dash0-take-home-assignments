@@ -28,18 +28,20 @@ src/
 │   └── authMiddleware.ts     # Bearer auth → 401
 │
 ├── rateLimit/
-│   └── tokenBucketRateLimiter.ts   # bucket class + middleware factory
+│   ├── rateLimiter.ts              # asynchronous quota contract
+│   ├── rateLimitMiddleware.ts      # HTTP response and Retry-After
+│   └── tokenBucketRateLimiter.ts   # in-memory example
 │
 ├── logs/
 │   ├── types.ts              # SanitizedLogEntry
-│   ├── deadLetterQueue.ts    # DLQ class, one instance per step
-│   ├── validation.ts         # entry validator/sanitizer
-│   ├── handler.ts            # POST /logs/json
-│   ├── queue.ts              # unbounded FIFO
-│   ├── processor.ts          # LogProcessor interface + STDOUT impl
-│   └── worker.ts             # worker loop, concurrency, retries
-│
-└── observability/
+│   ├── messaging.ts          # Producer, Consumer, in-memory broker and no-op DLQ
+│   ├── ingestion/
+│   │   ├── validation.ts     # entry validator/sanitizer
+│   │   └── handler.ts        # POST /logs/json
+│   └── consumer/
+│       ├── processor.ts      # LogProcessor interface + STDOUT impl
+│       └── worker.ts         # worker loop, concurrency, retries
+│       └── processor.ts      # log processing, tracing and retries
     └── tracing.ts            # NodeSDK setup + ingestion/worker span helpers
 ```
 
@@ -66,7 +68,7 @@ POST /logs/json            Authorization: Bearer <api-key>
   | 429 {error} + Retry-After
   v
 [validate + sanitize]      synchronous, per entry
-  |-- invalid ------------> validation DLQ (silent, retained in memory)
+  |-- invalid ------------> validation DLQ (silent, discarded)
   v
 [enqueue valid entries]    store the ingestion span context with each sanitized entry
   |-- batch handled ------> 202 {accepted, rejected:[{index, reason}]}
@@ -77,7 +79,7 @@ POST /logs/json            Authorization: Bearer <api-key>
   |-- success ------------> STDOUT (sanitized entry as one JSON line)
   |-- fails --------------> retry (exp. backoff, cap + jitter), max 3 retries
   v  retries exhausted
-                          processing DLQ (silent, retained in memory)
+                          processing DLQ (silent, discarded)
 ```
 
 ## Configuration
@@ -95,7 +97,6 @@ Log Processing) — small numbers, easily adjusted in one config module.
 | `RATE_LIMIT_REFILL_PER_SECOND` | `10` | token refill rate per API key |
 | `WORKER_CONCURRENCY` | `5` | max entries processed at once |
 | `PROCESSING_DELAY_MS` | `100` | simulated per-entry processing delay |
-| `PROCESSING_FAILURE_RATE` | `0` | fraction (0–1) of processing attempts that fail |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — (optional) | see Observability |
 | `OTEL_EXPORTER_OTLP_HEADERS` | — (optional) | e.g. `Authorization=Bearer <dash0-key>` |
 
@@ -160,11 +161,10 @@ Log Processing) — small numbers, easily adjusted in one config module.
 
 ### Entry validation and sanitization
 
-An entry is a plain object. Entries failing any rule are rejected to the
-validation DLQ with that single reason; entries passing are sanitized —
-only the fields below survive. Extra fields (top-level or inside `meta`)
-are ignored and removed: they never enter the queue and never appear on
-STDOUT.
+An entry is a plain object. Invalid entries go to the validation DLQ
+with their first rejection reason. Sanitization removes extra top-level
+fields and preserves arbitrary JSON fields inside `meta`, including nested
+objects and arrays.
 
 | Field | Rule | Sanitized form |
 | --- | --- | --- |
@@ -183,7 +183,7 @@ Sanitized entry shape:
   "timestamp": "2024-11-01T12:00:00Z",
   "level": "error",
   "message": "Disk usage above 90%",
-  "meta": { "host": "prod-server-1", "service": "disk-monitor" }
+  "meta": { "host": "prod-server-1", "service": "disk-monitor", "disk": { "used_percent": 91 } }
 }
 ```
 
@@ -191,9 +191,7 @@ Sanitized entry shape:
 
 Invalid entries (original entry + rejection reason) are pushed to a
 dedicated validation DLQ class. The DLQ is **silent**: nothing is written
-to STDOUT and there is no endpoint to read it. Entries are retained in an
-in-memory array inside the DLQ instance (inspectable in-process), one DLQ
-instance per pipeline step.
+to STDOUT. Each pipeline step has its own DLQ instance that immediately discards entries and reasons.
 
 ## Log Processing
 
@@ -202,24 +200,7 @@ instance per pipeline step.
 - The **unbounded** in-memory queue provides FIFO pickup. Concurrent
   processing may complete entries out of order.
 
-### Scaling trade-offs
-
-The rate limiter counts requests. At the default steady rate of 10
-requests per second, one key can submit 1,000 entries per second in
-batches of 100 that fit the body limit. Five worker slots with a 100 ms
-delay can process about 50 entries per second before overhead or retries.
-At that load the backlog grows by roughly 950 entries per second.
-
-The service continues accepting requests within the per-key limits even
-when the queue grows. Both DLQs also retain entries indefinitely. Sustained
-overload or repeated failures can exhaust memory. A crash or forced shutdown
-loses outstanding work and DLQ contents. A `202` confirms in-memory
-acceptance only.
-
-For production, bound queue capacity and DLQ retention, reject excess
-work with `503` before accepting it, and use a durable shared queue to
-scale workers independently. Multiple API instances would also need
-shared rate-limit state to enforce a global per-key quota.
+See [Backpressure and scaling](../../../assignment/backpressure.md) for capacity estimates and proposed overload handling.
 
 ### Worker and processor
 
@@ -236,15 +217,8 @@ shared rate-limit state to enforce a global per-key quota.
 
   The default processor simulates work (`PROCESSING_DELAY_MS`, default
   100ms) and then writes the sanitized entry to STDOUT as one JSON line,
-  unchanged (level already normalized; no extra fields; no wrapper).
-  It also applies the simulated-failure control (`PROCESSING_FAILURE_RATE`,
-  default 0): each attempt independently fails with that probability
-  (0–1, rolled after the simulated delay and before writing; a failed
-  attempt writes nothing). Retries re-roll, so rate 0 never fails and
-  rate 1 always fails (entry ends in the processing DLQ).
-- Processing failure happens **only** when the injected processor throws
-  (including the default processor's simulated-failure roll above).
-  There is no payload/`meta`-driven failure trigger.
+  unchanged, including the preserved metadata.
+- Retry an entry when the processor throws or rejects.
 
 ### Retries
 
@@ -260,8 +234,8 @@ shared rate-limit state to enforce a global per-key quota.
   helper or a hand-rolled delay; the observable behaviour above is what
   is pinned.)
 - After the 4th failed attempt, write the sanitized entry and last error
-  reason to the **processing DLQ** exactly once. This separate in-memory
-  DLQ is silent. The entry produces no STDOUT output.
+  reason to the **processing DLQ** exactly once. This separate
+  DLQ silently discards the entry and reason. The entry produces no STDOUT output.
 
 ## Observability
 
@@ -274,8 +248,11 @@ shared rate-limit state to enforce a global per-key quota.
   No endpoint configured → exporter disabled, one low-severity startup
   warning, service keeps running normally.
 - One ingestion span per `POST /logs/json` request (root span named
-  `POST /logs/json`), wrapping validation and enqueue. Its trace
-  context is captured once per request and stored on each queued entry.
+  `POST /logs/json`), covering authentication through response. It records
+  `http.request.method`, `http.route`, and `http.response.status_code` when
+  a response is sent. For validated batches it records `logs.accepted_count`
+  and `logs.rejected_count`. A 5xx response sets the span status to `ERROR`.
+  The service stores the span context on each queued entry.
 - At pickup, the worker creates one `process log entry` span per accepted
   entry. Use the stored context as its explicit parent, even if the
   ingestion span has ended. All entries from one request share its trace
