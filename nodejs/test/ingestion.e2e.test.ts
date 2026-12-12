@@ -158,18 +158,16 @@ describe('Tracing', () => {
 });
 
 describe('Shutdown', () => {
-    it('finishes retries and queued logs before flushing telemetry', async () => {
-        const service = await createTestService({ concurrency: 1, failuresBeforeSuccess: 2 });
-        const batch = [entry, { ...entry, message: 'queued' }];
-        await service.sendLogs(batch).expect(202);
+    it('flushes telemetry without waiting for active or queued logs', async () => {
+        const service = await createTestService({ concurrency: 1 });
+        await service.sendLogs([entry, { ...entry, message: 'queued' }]).expect(202);
 
         const stopped = service.shutdown();
-        await vi.advanceTimersByTimeAsync(100);
-        expect(service.flush).not.toHaveBeenCalled();
-        await vi.advanceTimersByTimeAsync(300);
+        await vi.advanceTimersByTimeAsync(0);
         await stopped;
 
-        expect(service.output).toEqual(batch);
+        expect(service.attempts).toEqual([entry.message]);
+        expect(service.output).toEqual([]);
         expect(service.flush).toHaveBeenCalledOnce();
     });
 });

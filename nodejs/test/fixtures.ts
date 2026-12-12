@@ -74,6 +74,6 @@ export async function createTestService(options: TestOptions = {}) {
             await vi.runAllTimersAsync();
             await consumer.drain();
         },
-        shutdown: () => shutdown(server, consumer, flush),
+        shutdown: () => shutdown(server, flush),
     };
 }

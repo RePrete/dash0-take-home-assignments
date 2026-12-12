@@ -8,7 +8,7 @@ import { withRetries } from './retry';
 type ProcessingDlq = Producer<DeadLetter<SanitizedLogEntry>>;
 
 export function logHandler(processor: LogProcessor, dlq: ProcessingDlq) {
-    return handleLog.bind(null, processor, dlq);
+    return (item: LogMessage, depth: number) => handleLog(processor, dlq, item, depth);
 }
 
 async function handleLog(processor: LogProcessor, dlq: ProcessingDlq, item: LogMessage, depth: number) {

@@ -1,16 +1,60 @@
 # Log ingestion service
 
+## Quick start
+
+From the `nodejs` directory, use Node.js 22 and pnpm. If you already have a
+`.env` file, skip the copy step.
+
+```sh
+pnpm install
+cp .env.example .env
+pnpm start
+```
+
+In another terminal, send a batch using the example API key. If you changed
+`API_KEYS` in `.env`, substitute one of your comma-separated keys.
+
+```sh
+curl -i http://localhost:3003/logs/json \
+  -H 'Authorization: Bearer change-me' \
+  -H 'Content-Type: application/json' \
+  -d '[{"timestamp":"2024-11-01T12:00:00Z","level":"info","message":"hello","meta":{"service":"demo"}}]'
+```
+
+Expect HTTP `202` with `{"accepted":1,"rejected":[]}`. The worker prints the
+entry to the server terminal asynchronously. To send five batches of ten
+entries using the first key in `.env`, run `make send-logs n=5 batch=10`.
+
+Send a non-empty array of up to 100 entries within the 100 KiB JSON body
+limit. For mixed batches, the service queues valid entries and lists rejected
+entries by zero-based index and reason in the same response.
+
+### Configure Dash0 tracing
+
+Uncomment `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_HEADERS` in
+`.env`. Set the endpoint to your Dash0 OTLP HTTP base URL without `/v1/traces`,
+replace the bearer token and select your dataset. Restart the service and send
+a batch. Look for `log-ingestion-service` in Dash0. Leaving the endpoint unset
+disables trace export.
+
 ## Implementation
 
 The service authenticates HTTP requests with API keys and limits requests per key.
-It queues valid logs in memory and reports rejected entries by index and reason.
+The queue is **intentionally unbounded and in memory only** to keep this
+exercise self-contained. HTTP `202` acknowledges admission to the queue.
+Sustained traffic above worker throughput can exhaust memory.
+
+On SIGINT or SIGTERM, the service stops accepting connections, waits for
+in-flight HTTP requests to finish publishing and flushes telemetry, with a
+five-second deadline overall. It exits without waiting for workers. Queued
+entries and work in progress can be lost.
 
 The consumer processes logs concurrently, simulates a configurable delay and writes successful
 entries to stdout. Failed attempts get up to three retries with backoff and jitter.
 Separate dead-letter queues (DLQs) discard invalid entries and logs that exhaust retries.
 
 OpenTelemetry traces link each request to its processing and retry attempts in
-Dash0. (Example adding flacky processing)
+Dash0. (Example with simulated processing failures)
 
 ![Dash0 trace showing log processing and retry attempts](docs/assets/traces.png)
 
@@ -25,7 +69,7 @@ in that file are test fixtures. No local `.env` or Dash0 credentials are needed.
 
 ## Further improvements
 
-- **Backpressure** — HTTP handler produce independently from queue capacity, in a prod environment a pressure-relieve system like backpressure or load shedding would be required.
+- **Backpressure** — In production, bound queue capacity and reject excess batches before enqueueing any of their entries.
 - **Scaling**
   - Send logs to a real queue.
   - The take-home uses an in-memory token bucket per API key. Across replicas, inject a shared service client implementing `RateLimiter` in `src/service.ts`. Its `tryConsume` call must check and consume quota atomically.
