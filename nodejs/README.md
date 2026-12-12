@@ -1,48 +1,45 @@
-# Node.js - take home assignment
+# Log ingestion service
 
-## Background
-You're building a core piece of an observability platform: a **log ingestion service**. 
-Clients (agents running on customer infrastructure) ship batches of structured log entries to your service over HTTP. 
-Your service must authenticate those clients, buffer incoming logs asynchronously, and process them reliably — 
-all while being designed with scale in mind.
+## Implementation
 
-## Requirements
+The service authenticates HTTP requests with API keys and limits requests per key.
+It queues valid logs in memory and reports rejected entries by index and reason.
 
-### Auth & Security
+The consumer processes logs concurrently, simulates a configurable delay and writes successful
+entries to stdout. Failed attempts get up to three retries with backoff and jitter.
+Separate dead-letter queues (DLQs) discard invalid entries and logs that exhaust retries.
 
-* Clients authenticate using an API key passed as a Bearer token.
-  * API keys can be stored in memory for this exercise, but design your code to allow swapping in a persistent store later.
-* Implement a simple rate limiter per API key (e.g. max 10 requests/second). 
-  * An in-memory implementation is fine
+OpenTelemetry traces link each request to its processing and retry attempts in
+Dash0. (Example adding flacky processing)
 
-### Log Ingestion Endpoint
+![Dash0 trace showing log processing and retry attempts](docs/assets/traces.png)
 
-* `POST /logs/json` - Accepts a batch of log entries as a JSON array of objects and each object is a log record.
-* Validate the payload
-* Push them onto an internal queue
+## Tests
 
-#### Example payload
-```json
-[
-    {
-      "timestamp": "2024-11-01T12:00:00Z",
-      "level": "error",
-      "message": "Disk usage above 90%",
-      "meta": { "host": "prod-server-1", "service": "disk-monitor" }
-    }
-]
-```
+Run `npm test` from the Node.js project directory. The validation suite documents
+the input rules. The end-to-end suite sends HTTP requests to a local server on
+an available port and checks processing, retries, tracing and shutdown.
 
-### Log Processing
-* A background worker drains the queue and "processes" each log entry
-  * They should be logged to STDOUT
-  * Simulate a processing delay per log entry to mimic real-world conditions
-* The worker should process entries concurrently, but with a configurable concurrency limit (e.g. max 5 at a time).
-* If a log entry fails processing, it should be retried up to 3 times
+The suite reads `.env.e2e` directly and captures traces in memory. The API keys
+in that file are test fixtures. No local `.env` or Dash0 credentials are needed.
 
-### Observability
-* Instrument the service using the OpenTelemetry Node.js SDK (@opentelemetry/sdk-node)
-* Create a child span for each log entry when it is picked up and processed by the worker.
-* Add relevant span attributes: log.level, log.service (from meta.service), queue.depth, worker.retry_count.
-* Mark spans as error when processing fails, and record the exception.
-* Use Dash0 as Backend for OpenTelemetry traces. You can sign up for a free account at https://dash0.com and get your API key to configure the OpenTelemetry exporter.
+## Further improvements
+
+- **Backpressure** — HTTP handler produce independently from queue capacity, in a prod environment a pressure-relieve system like backpressure or load shedding would be required.
+- **Scaling**
+  - Send logs to a real queue.
+  - The take-home uses an in-memory token bucket per API key. Across replicas, inject a shared service client implementing `RateLimiter` in `src/service.ts`. Its `tryConsume` call must check and consume quota atomically.
+- Queue batch read on top of parallel processing.
+- **Observability**
+  - RED metrics.
+  - Monitor queue depth, the age of the oldest queued log and worker utilization.
+  - E2E latency, retry rate and DLQ depth.
+  - Much more related to general nodejs deployment.
+
+
+### Traces notes
+The [assignment](assignment.md#observability) says:
+> Create a child span for each log entry when it is picked up and processed by the worker.
+
+I usually prefer using span links to connect producers and consumers, as [OpenTelemetry recommends by default](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/#consumer-spans).
+Here, I made each processing span a child of the HTTP request span to meet the assignment requirement.
