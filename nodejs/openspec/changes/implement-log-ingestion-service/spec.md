@@ -67,12 +67,11 @@ POST /logs/json            Authorization: Bearer <api-key>
   v
 [validate + sanitize]      synchronous, per entry
   |-- invalid ------------> validation DLQ (silent, retained in memory)
-  v  valid, sanitized
-202 {accepted, rejected:[{index, reason}]}
-  |
+  v
+[enqueue valid entries]    store the ingestion span context with each sanitized entry
+  |-- batch handled ------> 202 {accepted, rejected:[{index, reason}]}
   v
 [processing queue]         unbounded, in-memory, FIFO pickup
-  |                        ingestion trace context stored with each entry (for the worker span link)
   v
 [worker]                   concurrency-limited, injectable processor
   |-- success ------------> STDOUT (sanitized entry as one JSON line)
@@ -147,7 +146,10 @@ Log Processing) — small numbers, easily adjusted in one config module.
 - Validation is synchronous and per entry (partial accept): valid entries
   are queued; invalid entries go to the validation DLQ with a reason.
   One bad entry never blocks the rest of the batch.
-- Success → `202`:
+- Return `202` only after validating the entire batch and enqueueing all
+  valid entries. `accepted` counts entries enqueued. The handler never
+  waits for processing or retries, and their outcome cannot change the
+  response.
 
   ```json
   { "accepted": 9, "rejected": [{ "index": 3, "reason": "message is required" }] }
@@ -197,11 +199,27 @@ instance per pipeline step.
 
 ### Queue
 
-- In-memory, **unbounded**, FIFO pickup. (In-memory only because this is
-  an exercise; a real deployment would use a real queue system — there is
-  deliberately no capacity/`503` backpressure behaviour to spec.)
-- Pickup order is FIFO; completion order is **not** guaranteed under
-  concurrency.
+- The **unbounded** in-memory queue provides FIFO pickup. Concurrent
+  processing may complete entries out of order.
+
+### Scaling trade-offs
+
+The rate limiter counts requests. At the default steady rate of 10
+requests per second, one key can submit 1,000 entries per second in
+batches of 100 that fit the body limit. Five worker slots with a 100 ms
+delay can process about 50 entries per second before overhead or retries.
+At that load the backlog grows by roughly 950 entries per second.
+
+The service continues accepting requests within the per-key limits even
+when the queue grows. Both DLQs also retain entries indefinitely. Sustained
+overload or repeated failures can exhaust memory. A crash or forced shutdown
+loses outstanding work and DLQ contents. A `202` confirms in-memory
+acceptance only.
+
+For production, bound queue capacity and DLQ retention, reject excess
+work with `503` before accepting it, and use a durable shared queue to
+scale workers independently. Multiple API instances would also need
+shared rate-limit state to enforce a global per-key quota.
 
 ### Worker and processor
 
@@ -231,6 +249,8 @@ instance per pipeline step.
 ### Retries
 
 - A failing entry is retried up to **3 times** (4 attempts total).
+  Stop on the first success. A recovered entry produces one STDOUT line
+  and never enters the processing DLQ.
 - Backoff between attempts: exponential, **starting from 0**, with a cap
   and jitter. Delay before retry *n* (1-indexed) targets
   `min(cap, base * 2^(n-2))` for *n* ≥ 2 and `0` for *n* = 1, randomized
@@ -239,9 +259,9 @@ instance per pipeline step.
   code without env vars. (Implementation may use a small existing retry
   helper or a hand-rolled delay; the observable behaviour above is what
   is pinned.)
-- After the 4th failed attempt the entry (sanitized entry + last error
-  reason) goes to the **processing DLQ** — a separate DLQ class instance
-  from the validation DLQ, also silent and retained in memory.
+- After the 4th failed attempt, write the sanitized entry and last error
+  reason to the **processing DLQ** exactly once. This separate in-memory
+  DLQ is silent. The entry produces no STDOUT output.
 
 ## Observability
 
@@ -256,27 +276,26 @@ instance per pipeline step.
 - One ingestion span per `POST /logs/json` request (root span named
   `POST /logs/json`), wrapping validation and enqueue. Its trace
   context is captured once per request and stored on each queued entry.
-- One span per log entry (named `process log entry`), created when the
-  worker picks the entry up (span creation lives behind the
-  worker/tracing seam so per-attempt spans can replace this later
-  without restructuring):
-  - **Root of its own trace, linked to the ingestion request span**:
-    one trace per log entry — not a child of the ingestion span and
-    not aggregated under a queue-pickup span, so entries from one batch
-    are individual traces. The stored ingestion context (captured at
-    enqueue time, since the worker runs after the HTTP response) is
-    used as a span link when present and valid, keeping the async hop
-    back to the originating request navigable; without it the span is
-    still created, simply unlinked.
-  - All attempts of the entry are recorded on this single span:
-    exception event + error status per failed attempt,
-    `worker.retry_count` updated per attempt. The span ends on success
-    or when retries are exhausted (entry goes to the processing DLQ).
+- At pickup, the worker creates one `process log entry` span per accepted
+  entry. Use the stored context as its explicit parent, even if the
+  ingestion span has ended. All entries from one request share its trace
+  ID and have its ingestion span ID as their parent span ID.
+  - Keep the child span open across all attempts and backoff delays.
+    Record one exception event for each failed attempt. Leave the status
+    `UNSET` on success, including recovery. Set `ERROR` only when all four
+    attempts fail. End the span after success or transfer to the processing DLQ.
   - Attributes:
     - `log.level` — normalized level
     - `log.service` — `meta.service`, only when present
     - `queue.depth` — queue depth at pickup (after dequeue)
-    - `worker.retry_count` — retries already attempted (0 on first attempt)
+    - `worker.retry_count` — attempt number minus one, updated at the start
+      of each attempt
+
+| Processing outcome | Final `worker.retry_count` | Exception events | Final status |
+| --- | ---: | ---: | --- |
+| First attempt succeeds | 0 | 0 | `UNSET` |
+| Third attempt succeeds | 2 | 2 | `UNSET` |
+| All four attempts fail | 3 | 4 | `ERROR` |
 
 ## Health and Shutdown
 
@@ -284,8 +303,9 @@ instance per pipeline step.
   This **replaces** the skeleton's `GET /` ("Hello World"); `GET /` then
   falls through to the JSON `404`.
 - Graceful shutdown on `SIGINT`/`SIGTERM`: stop accepting new requests,
-  drain the processing queue, flush telemetry, then exit. A force-exit
-  timeout (e.g. 5s) bounds the drain so shutdown cannot hang forever.
+  finish queued entries, active attempts and scheduled retries, flush
+  telemetry, then exit. A force-exit timeout (e.g. 5s) bounds the drain
+  so shutdown cannot hang forever.
 
 ## Error Responses
 
@@ -305,14 +325,19 @@ routes — never express's default HTML):
 | `413` | more than 100 entries; body over the 100kb JSON limit |
 | `429` | per-key rate limit exhausted (with `Retry-After`) |
 
+## Automated tests
+
+Use Vitest to cover the HTTP contract, worker behavior, tracing and
+shutdown. Use controlled clocks and deterministic processor outcomes
+for rate limits, delays and retries. Capture spans in memory so tests
+run locally without credentials. The checklist in `tasks.md` defines
+the acceptance cases.
+
 ## Out of Scope
 
 - Persistence of keys, entries, or DLQs (in-memory only).
 - Bounded queue / backpressure rejection, DLQ retrieval or replay
   endpoints, DLQ output to STDOUT.
 - A real queue/broker, multi-instance scaling.
-- Automated tests — **deferred entirely** for now (no test strategy in
-  this spec; seams — injectable processor, DLQ instances, code-config
-  retry delays — are kept so tests can be added later).
 - Per-customer (vs per-key) rate limiting.
 - Payload-triggered processing failures.
