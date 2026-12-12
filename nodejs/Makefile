@@ -5,13 +5,10 @@ every ?= 0
 sleep ?= 0
 API_KEY = $(shell grep '^API_KEYS=' .env | cut -d= -f2 | cut -d, -f1)
 
-.PHONY: start stop send-logs
+.PHONY: start send-logs
 
 start: ## Run in the foreground with live logs (Ctrl+C to stop)
-	@node --import tsx scripts/server.mjs start
-
-stop: ## Gracefully stop the server started by make start
-	@node scripts/server.mjs stop
+	@pnpm start
 
 send-logs: ## Send n batches of batch logs each (usage: make send-logs n=100 batch=100 every=4 sleep=500)
 	@idx=1; req=0; \
