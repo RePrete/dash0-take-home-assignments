@@ -3,7 +3,7 @@ import type { Server } from 'node:http';
 
 export async function shutdown(
     server: Server,
-    consumer: Pick<Consumer<unknown>, 'drain'>,
+    consumer: Pick<Consumer, 'drain'>,
     flush: () => Promise<void>,
 ): Promise<void> {
     const timeout = setTimeout(() => process.exit(1), 5000);

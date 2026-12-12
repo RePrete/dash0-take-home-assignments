@@ -21,10 +21,10 @@ export function ingestLogs({ producer, validationDlq }: IngestionDependencies): 
 
             const parent: Context = res.locals.ingestionContext;
             for (const entry of batch.accepted) {
-                await producer.produce({ entry, parent });
+                await producer.write({ entry, parent });
             }
             for (const { entry, reason } of batch.rejected) {
-                await validationDlq.produce({ entry, reason });
+                await validationDlq.write({ entry, reason });
             }
 
             const accepted = batch.accepted.length;

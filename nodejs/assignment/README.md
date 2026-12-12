@@ -14,12 +14,21 @@ Dash0.
 
 ![Dash0 trace showing log processing and retry attempts](assets/traces.png)
 
+## Tests
+
+Run `npm test` from the Node.js project directory. The validation suite documents
+the input rules. The end-to-end suite sends HTTP requests to a local server on
+an available port and checks processing, retries, tracing and shutdown.
+
+The suite reads `.env.e2e` directly and captures traces in memory. The API keys
+in that file are test fixtures. No local `.env` or Dash0 credentials are needed.
+
 ## Further improvements
 
 - **Backpressure** — HTTP handler produce independently from queue capacity, in a prod environment a pressure-relieve system like backpressure or load shedding would be required.
 - **Scaling**
   - Send logs to a real queue. 
-  - The take-home uses an in-memory token bucket per API key. Across replicas, inject a shared service client implementing `RateLimiter` in `src/index.ts`. Its `tryConsume` call must check and consume quota atomically.
+  - The take-home uses an in-memory token bucket per API key. Across replicas, inject a shared service client implementing `RateLimiter` in `src/service.ts`. Its `tryConsume` call must check and consume quota atomically.
 - Queue batch read on top of parallel processing.
 - **Observability**
   - RED metrics.
