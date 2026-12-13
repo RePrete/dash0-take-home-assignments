@@ -1,4 +1,11 @@
 .idea/
 .claude/
 
+.env
+.env.*
+!.env.example
+!.env.e2e
 node_modules/
+*.log
+.server.pid
+.server.sock
