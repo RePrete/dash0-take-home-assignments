@@ -19,7 +19,7 @@ async function handleLog(processor: LogProcessor, dlq: ProcessingDlq, item: LogM
         await withRetries(() => processAttempt(processor, item.entry, finish.context, ++attempts));
     } catch (cause) {
         failure = asError(cause);
-        await dlq.write({ entry: item.entry, reason: failure.message });
+        await dlq.produce({ entry: item.entry, reason: failure.message });
     } finally {
         const retries = attempts - 1;
         finish(failure ? { success: false, retries, error: failure } : { success: true, retries });

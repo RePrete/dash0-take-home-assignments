@@ -41,6 +41,9 @@ disables trace export.
 ## Implementation
 
 The service authenticates HTTP requests with API keys and limits requests per key.
+The HTTP handler calls `produce()` to enqueue entries in a Node.js object-mode
+stream. Workers call `consume()` to share a single async iterator over the
+stream, so each entry goes to one worker.
 The queue is **intentionally unbounded and in memory only** to keep this
 exercise self-contained. HTTP `202` acknowledges admission to the queue.
 Sustained traffic above worker throughput can exhaust memory.
@@ -50,7 +53,7 @@ in-flight HTTP requests to finish publishing, drains active and queued work,
 then flushes telemetry. If shutdown exceeds five seconds, the process exits
 and any remaining work can be lost.
 
-The consumer processes logs concurrently, simulates a configurable delay and writes successful
+The worker pool processes logs concurrently, simulates a configurable delay and writes successful
 entries to stdout. Failed attempts get up to three retries with backoff and jitter.
 Separate dead-letter queues (DLQs) discard invalid entries and logs that exhaust retries.
 

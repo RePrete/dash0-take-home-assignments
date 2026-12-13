@@ -44,10 +44,10 @@ export async function createTestService(options: TestOptions = {}) {
 
     const validationDlq: DeadLetter<unknown>[] = [];
     const processingDlq: DeadLetter<SanitizedLogEntry>[] = [];
-    const { app, consumer } = createService(config, {
+    const { app, workerPool } = createService(config, {
         processor,
-        validationDlq: { async write(item) { validationDlq.push(item); } },
-        processingDlq: { async write(item) { processingDlq.push(item); } },
+        validationDlq: { async produce(item) { validationDlq.push(item); } },
+        processingDlq: { async produce(item) { processingDlq.push(item); } },
     });
     const server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -57,7 +57,7 @@ export async function createTestService(options: TestOptions = {}) {
     onTestFinished(async () => {
         if (server.listening) server.close();
         await vi.runAllTimersAsync();
-        await consumer.drain();
+        await workerPool.drain();
         await provider.shutdown();
         trace.disable();
         vi.useRealTimers();
@@ -72,8 +72,8 @@ export async function createTestService(options: TestOptions = {}) {
         get spans() { return exporter.getFinishedSpans(); },
         async drain() {
             await vi.runAllTimersAsync();
-            await consumer.drain();
+            await workerPool.drain();
         },
-        shutdown: () => shutdown(server, consumer, flush),
+        shutdown: () => shutdown(server, workerPool, flush),
     };
 }

@@ -1,62 +1,64 @@
+import { Readable } from 'node:stream';
 import type { Context } from '@opentelemetry/api';
 import type { SanitizedLogEntry } from './types';
 
 export type LogMessage = { entry: SanitizedLogEntry; parent: Context };
 export type DeadLetter<T> = { entry: T; reason: string };
 
-export interface Producer<T> {
-    write(message: T): Promise<void>;
-}
-
+type Delivery<T> = { message: T; depth: number };
 type Handler<T> = (message: T, depth: number) => Promise<void>;
 
-export interface Consumer {
+export interface Producer<T> {
+    produce(message: T): Promise<void>;
+}
+
+export interface Consumer<T> {
+    consume(): AsyncIterable<Delivery<T>>;
+    close(): void;
+}
+
+export interface Workers {
     start(): void;
     drain(): Promise<void>;
 }
 
-type Delivery<T> = { message: T; depth: number };
+export function createInMemoryQueue<T extends object>() {
+    // The producer pushes entries as they arrive, so the stream has nothing to pull.
+    const stream = new Readable({ objectMode: true, read() {} });
+    let closed = false;
 
-export class InMemoryBroker<T> implements Producer<T> {
-    private readonly messages: T[] = [];
-    private readonly readers = new Set<(delivery: Delivery<T>) => void>();
+    const producer: Producer<T> = {
+        async produce(message) {
+            if (closed) throw new Error('Queue is closed');
+            stream.push(message);
+        },
+    };
 
-    async write(message: T): Promise<void> {
-        const reader = this.readers.values().next().value;
-        if (reader) reader({ message, depth: 0 });
-        else this.messages.push(message);
-    }
-
-    async read(signal?: AbortSignal): Promise<Delivery<T> | undefined> {
-        // Drain buffered messages even after the consumer stops waiting for new ones.
-        if (this.messages.length) {
-            const message = this.messages.shift()!;
-            return { message, depth: this.messages.length };
+    async function* deliveries(): AsyncGenerator<Delivery<T>> {
+        for await (const message of stream) {
+            yield { message, depth: stream.readableLength };
         }
-        if (signal?.aborted) return undefined;
-
-        return new Promise(resolve => {
-            const cancel = () => {
-                this.readers.delete(deliver);
-                resolve(undefined);
-            };
-            const deliver = (delivery: Delivery<T>) => {
-                this.readers.delete(deliver);
-                signal?.removeEventListener('abort', cancel);
-                resolve(delivery);
-            };
-            this.readers.add(deliver);
-            signal?.addEventListener('abort', cancel, { once: true });
-        });
     }
+
+    // All workers share one iterator so each message goes to exactly one worker.
+    const sharedIterator = deliveries();
+    const consumer: Consumer<T> = {
+        consume: () => sharedIterator,
+        close() {
+            if (closed) return;
+            closed = true;
+            stream.push(null);
+        },
+    };
+
+    return { producer, consumer };
 }
 
-export class InMemoryConsumer<T> implements Consumer {
-    private readonly stopping = new AbortController();
+export class WorkerPool<T> implements Workers {
     private readonly loops: Promise<void>[] = [];
 
     constructor(
-        private readonly broker: InMemoryBroker<T>,
+        private readonly consumer: Consumer<T>,
         private readonly concurrency: number,
         private readonly handler: Handler<T>,
     ) {
@@ -68,14 +70,12 @@ export class InMemoryConsumer<T> implements Consumer {
     start(): void {
         if (this.loops.length) return;
         for (let i = 0; i < this.concurrency; i++) {
-            this.loops.push(this.consume());
+            this.loops.push(this.runWorker());
         }
     }
 
-    private async consume(): Promise<void> {
-        while (true) {
-            const delivery = await this.broker.read(this.stopping.signal);
-            if (!delivery) return;
+    private async runWorker(): Promise<void> {
+        for await (const delivery of this.consumer.consume()) {
             try {
                 await this.handler(delivery.message, delivery.depth);
             } catch (error) {
@@ -85,13 +85,13 @@ export class InMemoryConsumer<T> implements Consumer {
     }
 
     async drain(): Promise<void> {
-        this.stopping.abort();
+        this.consumer.close();
         await Promise.all(this.loops);
     }
 }
 
 export class NoopProducer<T> implements Producer<T> {
-    async write(_message: T): Promise<void> {
+    async produce(_message: T): Promise<void> {
         // The example DLQ discards messages without retaining their payloads.
     }
 }

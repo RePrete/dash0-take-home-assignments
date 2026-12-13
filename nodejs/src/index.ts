@@ -5,7 +5,7 @@ import { shutdown } from './shutdown';
 
 const config = loadConfig();
 const sdk = startTracing(config.OTEL_EXPORTER_OTLP_ENDPOINT);
-const { app, consumer } = createService(config);
+const { app, workerPool } = createService(config);
 export const server = app.listen(config.PORT);
 
 // The process manager and Makefile can both signal the same server.
@@ -13,7 +13,7 @@ let stopping = false;
 function stop() {
     if (stopping) return;
     stopping = true;
-    shutdown(server, consumer, () => sdk.shutdown()).then(() => process.exit(0), error => {
+    shutdown(server, workerPool, () => sdk.shutdown()).then(() => process.exit(0), error => {
         console.error('Shutdown failed', error);
         process.exit(1);
     });
