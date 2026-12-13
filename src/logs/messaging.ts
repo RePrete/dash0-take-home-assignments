@@ -55,7 +55,7 @@ export function createInMemoryQueue<T extends object>() {
 }
 
 export class WorkerPool<T> implements Workers {
-    private readonly loops: Promise<void>[] = [];
+    private readonly workerTasks: Promise<void>[] = [];
 
     constructor(
         private readonly consumer: Consumer<T>,
@@ -68,9 +68,10 @@ export class WorkerPool<T> implements Workers {
     }
 
     start(): void {
-        if (this.loops.length) return;
+        if (this.workerTasks.length) return;
         for (let i = 0; i < this.concurrency; i++) {
-            this.loops.push(this.runWorker());
+            // Each task processes one message at a time.
+            this.workerTasks.push(this.runWorker());
         }
     }
 
@@ -86,7 +87,7 @@ export class WorkerPool<T> implements Workers {
 
     async drain(): Promise<void> {
         this.consumer.close();
-        await Promise.all(this.loops);
+        await Promise.all(this.workerTasks);
     }
 }
 

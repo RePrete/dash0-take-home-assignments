@@ -1,5 +1,7 @@
 # Log ingestion service
 
+[![Tests](https://github.com/RePrete/dash0-take-home-assignments/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/RePrete/dash0-take-home-assignments/actions/workflows/test.yml)
+
 ## Quick start
 
 Run these commands from the repository root with Node.js 22 and pnpm.
