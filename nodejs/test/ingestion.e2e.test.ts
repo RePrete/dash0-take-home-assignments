@@ -66,7 +66,7 @@ describe('Log ingestion', () => {
         await service.sendLogs([entry, invalid]).expect(202, {
             accepted: 1, rejected: [{ index: 1, reason }],
         });
-        await service.sendLogs([null]).expect(202, {
+        await service.sendLogs([null]).expect(422, {
             accepted: 0, rejected: [{ index: 0, reason: 'entry must be an object' }],
         });
 
@@ -158,16 +158,19 @@ describe('Tracing', () => {
 });
 
 describe('Shutdown', () => {
-    it('flushes telemetry without waiting for active or queued logs', async () => {
+    it('drains active and queued logs before flushing telemetry', async () => {
         const service = await createTestService({ concurrency: 1 });
-        await service.sendLogs([entry, { ...entry, message: 'queued' }]).expect(202);
+        const batch = [entry, { ...entry, message: 'queued' }];
+        await service.sendLogs(batch).expect(202);
 
         const stopped = service.shutdown();
-        await vi.advanceTimersByTimeAsync(0);
-        await stopped;
+        await vi.advanceTimersByTimeAsync(100);
+        expect(service.output).toEqual([entry]);
+        expect(service.flush).not.toHaveBeenCalled();
 
-        expect(service.attempts).toEqual([entry.message]);
-        expect(service.output).toEqual([]);
+        await vi.runAllTimersAsync();
+        await stopped;
+        expect(service.output).toEqual(batch);
         expect(service.flush).toHaveBeenCalledOnce();
     });
 });

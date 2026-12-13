@@ -27,7 +27,8 @@ entries using the first key in `.env`, run `make send-logs n=5 batch=10`.
 
 Send a non-empty array of up to 100 entries within the 100 KiB JSON body
 limit. For mixed batches, the service queues valid entries and lists rejected
-entries by zero-based index and reason in the same response.
+entries by zero-based index and reason in the same response. If every entry
+is invalid, the service returns HTTP `422` with the same response format.
 
 ### Configure Dash0 tracing
 
@@ -45,9 +46,9 @@ exercise self-contained. HTTP `202` acknowledges admission to the queue.
 Sustained traffic above worker throughput can exhaust memory.
 
 On SIGINT or SIGTERM, the service stops accepting connections, waits for
-in-flight HTTP requests to finish publishing and flushes telemetry, with a
-five-second deadline overall. It exits without waiting for workers. Queued
-entries and work in progress can be lost.
+in-flight HTTP requests to finish publishing, drains active and queued work,
+then flushes telemetry. If shutdown exceeds five seconds, the process exits
+and any remaining work can be lost.
 
 The consumer processes logs concurrently, simulates a configurable delay and writes successful
 entries to stdout. Failed attempts get up to three retries with backoff and jitter.

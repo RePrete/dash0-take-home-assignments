@@ -30,7 +30,7 @@ export function ingestLogs({ producer, validationDlq }: IngestionDependencies): 
             const accepted = batch.accepted.length;
             const rejected = batch.rejected.map(({ index, reason }) => ({ index, reason }));
             res.locals.ingestionCounts = { accepted, rejected: rejected.length };
-            res.status(202).json({ accepted, rejected });
+            res.status(accepted > 0 ? 202 : 422).json({ accepted, rejected });
         } catch (error) {
             next(error);
         }
