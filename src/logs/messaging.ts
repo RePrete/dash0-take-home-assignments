@@ -55,7 +55,7 @@ export function createInMemoryQueue<T extends object>() {
 }
 
 export class WorkerPool<T> implements Workers {
-    private readonly workerTasks: Promise<void>[] = [];
+    private readonly workers: Promise<void>[] = [];
 
     constructor(
         private readonly consumer: Consumer<T>,
@@ -68,14 +68,14 @@ export class WorkerPool<T> implements Workers {
     }
 
     start(): void {
-        if (this.workerTasks.length) return;
+        if (this.workers.length) return;
         for (let i = 0; i < this.concurrency; i++) {
             // Each task processes one message at a time.
-            this.workerTasks.push(this.runWorker());
+            this.workers.push(this.processMessages());
         }
     }
 
-    private async runWorker(): Promise<void> {
+    private async processMessages(): Promise<void> {
         for await (const delivery of this.consumer.consume()) {
             try {
                 await this.handler(delivery.message, delivery.depth);
@@ -87,7 +87,7 @@ export class WorkerPool<T> implements Workers {
 
     async drain(): Promise<void> {
         this.consumer.close();
-        await Promise.all(this.workerTasks);
+        await Promise.all(this.workers);
     }
 }
 
