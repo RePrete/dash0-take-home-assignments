@@ -4,8 +4,8 @@
 
 ## Quick start
 
-Run these commands from the repository root with Node.js 22 and pnpm.
-If you already have a `.env` file, skip the copy step.
+You’ll need Node.js 22 and pnpm. Run these commands from the repository root.
+Skip the copy step if you already have a `.env` file.
 
 ```sh
 pnpm install
@@ -13,8 +13,8 @@ cp .env.example .env
 pnpm start
 ```
 
-In another terminal, send a batch using the example API key. If you changed
-`API_KEYS` in `.env`, substitute one of your comma-separated keys.
+Open a second terminal and send a batch with the example API key.
+If you changed `API_KEYS` in `.env`, replace `change-me` with one of your keys.
 
 ```sh
 curl -i http://localhost:3003/logs/json \
@@ -23,73 +23,78 @@ curl -i http://localhost:3003/logs/json \
   -d '[{"timestamp":"2024-11-01T12:00:00Z","level":"info","message":"hello","meta":{"service":"demo"}}]'
 ```
 
-Expect HTTP `202` with `{"accepted":1,"rejected":[]}`. The worker prints the
-entry to the server terminal asynchronously. To send five batches of ten
-entries using the first key in `.env`, run `make send-logs n=5 batch=10`.
+The service returns HTTP `202` with `{"accepted":1,"rejected":[]}`. A worker
+prints the entry in the server terminal. To send five batches of ten entries
+each, run `make send-logs n=5 batch=10`. This uses the first key in `.env`.
 
-Send a non-empty array of up to 100 entries within the 100 KiB JSON body
-limit. For mixed batches, the service queues valid entries and lists rejected
-entries by zero-based index and reason in the same response. If every entry
-is invalid, the service returns HTTP `422` with the same response format.
+Send a JSON array of 1 to 100 entries. The request body can be up to 100 KiB.
+If a batch contains both valid and invalid entries, the service queues the
+valid ones. The response lists each rejected entry’s zero-based index and
+the reason for rejection. If all entries are invalid, the service returns
+HTTP `422` with the same response format.
 
 ### Configure Dash0 tracing
 
 Uncomment `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_HEADERS` in
-`.env`. Set the endpoint to your Dash0 OTLP HTTP base URL without `/v1/traces`,
-replace the bearer token and select your dataset. Restart the service and send
-a batch. Look for `log-ingestion-service` in Dash0. Leaving the endpoint unset
-disables trace export.
+`.env`. Use your Dash0 OTLP HTTP base URL without `/v1/traces`. Set the bearer
+token and dataset in the headers. Restart the service, send a batch, and
+look for `log-ingestion-service` in Dash0. Leave the endpoint unset to
+disable trace export.
 
 ## Implementation
 
-The service authenticates HTTP requests with API keys and limits requests per key.
-The HTTP handler calls `produce()` to enqueue entries in a Node.js object-mode
-stream. Workers call `consume()` to share a single async iterator over the
-stream, so each entry goes to one worker.
-The queue is **intentionally unbounded and in memory only** to keep this
-exercise self-contained. HTTP `202` acknowledges admission to the queue.
-Sustained traffic above worker throughput can exhaust memory.
+The service checks the API key on each HTTP request and applies a separate
+rate limit to each key. The HTTP handler calls `produce()` to add entries to
+a Node.js stream in object mode. Workers call `consume()` and share a single
+async iterator over the stream, so only one worker picks up each entry.
+To keep the exercise self-contained, I used **an unbounded, in-memory queue**.
+HTTP `202` means the service has queued the accepted entries. If logs keep
+arriving faster than workers can process them, the service can run out of memory.
 
-On SIGINT or SIGTERM, the service stops accepting connections, waits for
-in-flight HTTP requests to finish publishing, drains active and queued work,
-then flushes telemetry. If shutdown exceeds five seconds, the process exits
-and any remaining work can be lost.
+On SIGINT or SIGTERM, the service stops accepting new connections and waits
+for active HTTP requests to finish adding entries to the queue. Workers then
+finish all pending work before the service flushes telemetry. If shutdown
+takes longer than five seconds, the process exits and may lose unfinished work.
 
-The worker pool processes logs concurrently, simulates a configurable delay and writes successful
-entries to stdout. Failed attempts get up to three retries with backoff and jitter.
-Separate dead-letter queues (DLQs) discard invalid entries and logs that exhaust retries.
+Workers process entries in parallel, simulate a configurable delay, and write
+successful entries to stdout. If processing fails, the worker retries up to
+three times with backoff and jitter. Invalid entries and entries that fail
+all retries go to separate dead-letter queues (DLQs). Both discard their contents.
 
-OpenTelemetry traces link each request to its processing and retry attempts in
-Dash0. (Example with simulated processing failures)
+OpenTelemetry traces show how workers process each entry in an HTTP request.
+The Dash0 trace below shows retries after simulated failures.
 
 ![Dash0 trace showing log processing and retry attempts](docs/assets/traces.png)
 
 ## Tests
 
-Run `pnpm test` from the repository root. The validation suite documents
-the input rules. The end-to-end suite sends HTTP requests to a local server on
-an available port and checks processing, retries, tracing and shutdown.
+Run `pnpm test` from the repository root. The validation tests show which
+inputs the service accepts. The end-to-end tests start a local server on an
+available port and send HTTP requests to check processing, retries, tracing,
+and shutdown.
 
-The suite reads `.env.e2e` directly and captures traces in memory. The API keys
-in that file are test fixtures. No local `.env` or Dash0 credentials are needed.
+The end-to-end tests read their settings and test API keys from `.env.e2e`
+and capture traces in memory. You don’t need a local `.env` file or Dash0 credentials.
 
 ## Further improvements
 
-- **Backpressure** — In production, bound queue capacity and reject excess batches before enqueueing any of their entries.
+- **Backpressure** — Limit the queue size. If there’s too little room for a whole batch, reject it before adding any entries.
 - **Scaling**
-  - Send logs to a real queue.
-  - The take-home uses an in-memory token bucket per API key. Across replicas, inject a shared service client implementing `RateLimiter` in `src/service.ts`. Its `tryConsume` call must check and consume quota atomically.
-- Queue batch read on top of parallel processing.
+  - Move logs to a shared, durable queue.
+  - Each instance currently keeps an in-memory token bucket per API key. To enforce a single limit across replicas, inject a client for a shared rate limiter in `src/service.ts`. The client must implement `RateLimiter` and check and consume quota in one atomic `tryConsume` call.
+- Read entries from the queue in batches and process them in parallel.
 - **Observability**
-  - RED metrics.
-  - Monitor queue depth, the age of the oldest queued log and worker utilization.
-  - E2E latency, retry rate and DLQ depth.
-  - Much more related to general nodejs deployment.
+  - Track request rate, error rate, and request duration.
+  - Monitor queue depth, the age of the oldest queued entry, and worker utilization.
+  - Measure end-to-end latency, retry rate, and the number of entries in each DLQ.
+  - Monitor Node.js memory usage and event loop lag.
 
 
-### Traces notes
-The [assignment](assignment.md#observability) says:
+### Trace relationships
+The [assignment](assignment.md#observability) requires a child span for each entry.
 > Create a child span for each log entry when it is picked up and processed by the worker.
 
-I usually prefer using span links to connect producers and consumers, as [OpenTelemetry recommends by default](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/#consumer-spans).
-Here, I made each processing span a child of the HTTP request span to meet the assignment requirement.
+I usually use span links to connect producers and consumers, following
+[OpenTelemetry’s default recommendation](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/#consumer-spans).
+For this assignment, I made the HTTP request span the parent of each entry’s
+processing span.
